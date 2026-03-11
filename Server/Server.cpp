@@ -3,7 +3,7 @@
 #include<thread>
 #include<vector>
 
-
+class Server;
 
 using tcp = boost::asio::ip::tcp;
 
@@ -14,14 +14,15 @@ private:
     tcp::socket socket;
     std::string receiveData;
     std::string messageBuffer;
+    std::weak_ptr<Server> server;
     static constexpr uint16_t maxSize = 1024;
     char data[maxSize];
 
 public:
 
-    explicit Session(tcp::socket _socket) : socket(std::move(_socket)) { std::cout << "Connection is opened\n"; }
+    explicit Session(tcp::socket _socket, std::shared_ptr<Server> _server) : socket(std::move(_socket)), server(_server) { std::cout << "Connection is opened\n"; }
 
-    ~Session() { std::cout << "Connection is close\n"; }
+    ~Session();
 
 public:
 
@@ -29,6 +30,23 @@ public:
     
         doRead();
     }
+
+
+    void send(const std::string& message) {
+
+        auto msg = std::make_unique<std::string>(message);
+        boost::asio::async_write(socket, boost::asio::buffer(*msg), [this, msg = std::move(msg)](boost::system::error_code ec, std::size_t) {
+
+            if (ec) {
+
+                socket.close();
+
+            }
+
+        });
+
+    }
+
 
 private:
 
@@ -60,7 +78,7 @@ private:
                     self->messageBuffer.erase(0, pos + 1);
                 }
 
-                self->doWrite(lenght);
+                self->doRead();
             }
             else {
 
@@ -90,15 +108,19 @@ private:
 
     }
 
+
+
 };
 
 
 
-class Server {
+class Server : public std::enable_shared_from_this<Server> {
 private:
     
     boost::asio::io_context& io_contex;
     tcp::acceptor acceptor;
+    std::vector<std::shared_ptr<Session>> sessions;
+    std::mutex sessions_mutex;
 
 public:
 
@@ -108,13 +130,48 @@ public:
         doAccept();
     }
 
+
+public:
+
+    void deliver(const std::string& message, std::shared_ptr<Session> sender) {
+
+        std::lock_guard<std::mutex> lock(sessions_mutex);
+        for (auto& sess: sessions) {
+
+            if (sess != sender)
+                sess->send(message);
+        }
+    }
+
+
+    void addSession(std::shared_ptr<Session> session) {
+
+        std::lock_guard<std::mutex> lock(sessions_mutex);
+
+        sessions.emplace_back(session);
+    }
+
+    void removeSession(std::shared_ptr<Session> session) {
+
+        std::lock_guard<std::mutex> lock(sessions_mutex);
+        std::erase_if(sessions, [&](const auto& sess) {
+
+            return sess == session;
+        });
+
+    }
+
 private:
 
     void doAccept() {
     
         acceptor.async_accept([this](boost::system::error_code ec, tcp::socket socket) { if (!ec) {
 
-            std::make_shared<Session>(std::move(socket))->start();
+
+            auto session = std::make_shared<Session>(std::move(socket), shared_from_this());
+            addSession(session);
+            session->start();
+
         }
         else {
 
@@ -124,20 +181,21 @@ private:
     }
 };
 
+Session::~Session() {
+
+    std::cout << "Connection is close\n"; if (auto srv = server.lock()) srv->removeSession(shared_from_this());
+
+}
 
 
 
-
-
-
-int main(void)
-{
+int main(void) {
 
     try {
 
         boost::asio::io_context contex;
 
-        Server server(contex, 12345);
+        auto server = std::make_shared<Server>(contex, 12345);
 
         std::cout << "Server is waiting connections\n";
 
@@ -155,13 +213,10 @@ int main(void)
         for (auto& thread : threads)
             thread.join();
 
-
-
     }
     catch (std::exception& ec) {
         std::cout << ec.what() << '\n';
     }
 
 }
-
 
